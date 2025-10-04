@@ -28,6 +28,7 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Predicate;
+import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.util.netty.DnsResolverUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
@@ -50,6 +51,16 @@ public class DnsResolverGroupImpl implements AutoCloseable {
         this.dnsAddressResolverGroup = createAddressResolverGroup(eventLoopGroup, bindAddress, dnsServerAddresses);
     }
 
+    public DnsResolverGroupImpl(EventLoopGroup eventLoopGroup, PulsarClientSharedResources.DnsConfig dnsConfig) {
+        Optional<InetSocketAddress> bindAddress = Optional.ofNullable(dnsConfig.getDnsLookupBindAddress())
+                .or(() -> Optional.ofNullable(dnsConfig.getDnsLookupBindPort() != 0 ? 
+                    new InetSocketAddress("0.0.0.0", dnsConfig.getDnsLookupBindPort()) : null));
+        Optional<DnsServerAddressStreamProvider> dnsServerAddresses = Optional.ofNullable(dnsConfig.getDnsServerAddresses())
+                .filter(Predicate.not(List::isEmpty))
+                .map(SequentialDnsServerAddressStreamProvider::new);
+        this.dnsAddressResolverGroup = createAddressResolverGroup(eventLoopGroup, bindAddress, dnsServerAddresses, dnsConfig);
+    }
+
     public DnsResolverGroupImpl(EventLoopGroup eventLoopGroup, Optional<InetSocketAddress> bindAddress,
                                 Optional<DnsServerAddressStreamProvider> dnsServerAddresses) {
         this.dnsAddressResolverGroup = createAddressResolverGroup(eventLoopGroup, bindAddress, dnsServerAddresses);
@@ -66,12 +77,48 @@ public class DnsResolverGroupImpl implements AutoCloseable {
         return new DnsAddressResolverGroup(dnsNameResolverBuilder);
     }
 
+    private static DnsAddressResolverGroup createAddressResolverGroup(EventLoopGroup eventLoopGroup,
+                                                                      Optional<InetSocketAddress> bindAddress,
+                                                                      Optional<DnsServerAddressStreamProvider>
+                                                                              dnsServerAddresses,
+                                                                      PulsarClientSharedResources.DnsConfig dnsConfig) {
+        DnsNameResolverBuilder dnsNameResolverBuilder = createDnsNameResolverBuilder(eventLoopGroup, dnsConfig);
+        bindAddress.ifPresent(dnsNameResolverBuilder::localAddress);
+        dnsServerAddresses.ifPresent(dnsNameResolverBuilder::nameServerProvider);
+
+        return new DnsAddressResolverGroup(dnsNameResolverBuilder);
+    }
+
     private static DnsNameResolverBuilder createDnsNameResolverBuilder(EventLoopGroup eventLoopGroup) {
         DnsNameResolverBuilder dnsNameResolverBuilder = new DnsNameResolverBuilder()
                 .traceEnabled(true)
                 .channelType(EventLoopUtil.getDatagramChannelClass(eventLoopGroup))
                 .socketChannelType(EventLoopUtil.getClientSocketChannelClass(eventLoopGroup), true);
         DnsResolverUtil.applyJdkDnsCacheSettings(dnsNameResolverBuilder);
+        return dnsNameResolverBuilder;
+    }
+
+    private static DnsNameResolverBuilder createDnsNameResolverBuilder(EventLoopGroup eventLoopGroup,
+                                                                      PulsarClientSharedResources.DnsConfig dnsConfig) {
+        DnsNameResolverBuilder dnsNameResolverBuilder = new DnsNameResolverBuilder()
+                .traceEnabled(true)
+                .channelType(EventLoopUtil.getDatagramChannelClass(eventLoopGroup))
+                .socketChannelType(EventLoopUtil.getClientSocketChannelClass(eventLoopGroup), true);
+        
+        // Apply custom DNS configuration
+        if (dnsConfig.getDnsCacheTtlSeconds() > 0) {
+            dnsNameResolverBuilder.ttl(dnsConfig.getDnsCacheTtlSeconds());
+        }
+        if (dnsConfig.getDnsNegativeCacheTtlSeconds() >= 0) {
+            dnsNameResolverBuilder.negativeTtl(dnsConfig.getDnsNegativeCacheTtlSeconds());
+        }
+        if (dnsConfig.getDnsQueryTimeoutMs() > 0) {
+            dnsNameResolverBuilder.queryTimeoutMillis(dnsConfig.getDnsQueryTimeoutMs());
+        }
+        if (dnsConfig.getDnsResolveTimeoutMs() > 0) {
+            dnsNameResolverBuilder.resolveCacheMaxSize(1024);
+        }
+        
         return dnsNameResolverBuilder;
     }
 

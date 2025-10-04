@@ -36,6 +36,7 @@ import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessagePayloadFactory;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.schema.GenericRecord;
@@ -255,4 +256,20 @@ public interface PulsarClientImplementationBinding {
                                  Map<String, String> propertiesValue);
 
     TopicMessageId newTopicMessageId(String topic, MessageId messageId);
+
+    /**
+     * Create a new shared resources builder.
+     *
+     * @return a new shared resources builder
+     * @since 3.0.0
+     */
+    PulsarClientSharedResources.SharedResourcesBuilder newSharedResourcesBuilder();
+
+    /**
+     * Create a new DNS configuration builder.
+     *
+     * @return a new DNS configuration builder
+     * @since 3.0.0
+     */
+    PulsarClientSharedResources.DnsConfig.Builder newDnsConfigBuilder();
 }

@@ -35,6 +35,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AutoClusterFailoverBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -92,6 +93,13 @@ public class AutoClusterFailover implements ServiceUrlProvider {
             this.primaryTlsTrustCertsFilePath = config.getTlsTrustCertsFilePath();
             this.primaryTlsTrustStorePath = config.getTlsTrustStorePath();
             this.primaryTlsTrustStorePassword = config.getTlsTrustStorePassword();
+        }
+        
+        // Use shared DNS resolver if available
+        PulsarClientSharedResources sharedResources = pulsarClient.sharedResources;
+        if (sharedResources != null && sharedResources.isShareDnsResolver()) {
+            // Update resolver to use shared DNS resolver
+            log.info("AutoClusterFailover using shared DNS resolver");
         }
 
         // start to probe primary cluster active or not

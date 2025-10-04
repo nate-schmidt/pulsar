@@ -61,6 +61,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.RegexSubscriptionMode;
@@ -170,8 +171,14 @@ public class PulsarClientImpl implements PulsarClient {
     @Getter
     private TransactionCoordinatorClientImpl tcClient;
 
+    private final PulsarClientSharedResources sharedResources;
+
     public PulsarClientImpl(ClientConfigurationData conf) throws PulsarClientException {
         this(conf, null, null, null, null, null, null, null, null);
+    }
+
+    public PulsarClientImpl(ClientConfigurationData conf, PulsarClientSharedResources sharedResources) throws PulsarClientException {
+        this(conf, sharedResources, null, null, null, null, null, null, null, null);
     }
 
     public PulsarClientImpl(ClientConfigurationData conf, EventLoopGroup eventLoopGroup) throws PulsarClientException {
@@ -199,7 +206,8 @@ public class PulsarClientImpl implements PulsarClient {
     }
 
     @Builder(builderClassName = "PulsarClientImplBuilder")
-    private PulsarClientImpl(ClientConfigurationData conf, EventLoopGroup eventLoopGroup, ConnectionPool connectionPool,
+    private PulsarClientImpl(ClientConfigurationData conf, PulsarClientSharedResources sharedResources, 
+                             EventLoopGroup eventLoopGroup, ConnectionPool connectionPool,
                              Timer timer, ExecutorProvider externalExecutorProvider,
                              ExecutorProvider internalExecutorProvider,
                              ScheduledExecutorProvider scheduledExecutorProvider,
@@ -213,60 +221,131 @@ public class PulsarClientImpl implements PulsarClient {
                 throw new PulsarClientException.InvalidConfigurationException("Invalid client configuration");
             }
             this.conf = conf;
-            this.createdEventLoopGroup = eventLoopGroup == null;
-            this.createdCnxPool = connectionPool == null;
-            if ((externalExecutorProvider == null) != (internalExecutorProvider == null)) {
-                throw new IllegalArgumentException(
-                        "Both externalExecutorProvider and internalExecutorProvider must be specified or unspecified.");
+            this.sharedResources = sharedResources;
+            
+            // Use shared resources if provided
+            if (sharedResources != null) {
+                ((PulsarClientSharedResourcesImpl) sharedResources).incrementReferenceCount();
+                this.createdEventLoopGroup = !sharedResources.isShareEventLoop();
+                this.createdCnxPool = connectionPool == null;
+                this.createdExecutorProviders = !sharedResources.isShareThreadPools();
+                this.createdScheduledProviders = !sharedResources.isShareThreadPools();
+                this.createdLookupProviders = !sharedResources.isShareThreadPools();
+                
+                eventLoopGroupReference = sharedResources.isShareEventLoop() ? 
+                    sharedResources.getSharedEventLoopGroup() : 
+                    (eventLoopGroup != null ? eventLoopGroup : getEventLoopGroup(conf));
+            } else {
+                this.createdEventLoopGroup = eventLoopGroup == null;
+                this.createdCnxPool = connectionPool == null;
+                if ((externalExecutorProvider == null) != (internalExecutorProvider == null)) {
+                    throw new IllegalArgumentException(
+                            "Both externalExecutorProvider and internalExecutorProvider must be specified or unspecified.");
+                }
+                this.createdExecutorProviders = externalExecutorProvider == null;
+                this.createdScheduledProviders = scheduledExecutorProvider == null;
+                this.createdLookupProviders = lookupExecutorProvider == null;
+                eventLoopGroupReference = eventLoopGroup != null ? eventLoopGroup : getEventLoopGroup(conf);
             }
-            this.createdExecutorProviders = externalExecutorProvider == null;
-            this.createdScheduledProviders = scheduledExecutorProvider == null;
-            this.createdLookupProviders = lookupExecutorProvider == null;
-            eventLoopGroupReference = eventLoopGroup != null ? eventLoopGroup : getEventLoopGroup(conf);
             this.eventLoopGroup = eventLoopGroupReference;
             this.instrumentProvider = new InstrumentProvider(conf.getOpenTelemetry());
             clientClock = conf.getClock();
             conf.getAuthentication().start();
-            this.scheduledExecutorProvider = scheduledExecutorProvider != null ? scheduledExecutorProvider :
-                    new ScheduledExecutorProvider(conf.getNumIoThreads(), "pulsar-client-scheduled");
-            if (connectionPool != null) {
-                connectionPoolReference = connectionPool;
-                dnsResolverGroupLocalInstance = null;
-                addressResolver = null;
-            } else {
-                DnsResolverGroupImpl dnsResolverGroupReference;
-                if (dnsResolverGroup == null) {
-                    dnsResolverGroupReference =
-                            dnsResolverGroupLocalInstance = new DnsResolverGroupImpl(eventLoopGroupReference, conf);
-                } else {
-                    dnsResolverGroupReference = dnsResolverGroup;
+            // Initialize executors and DNS resolver based on shared resources
+            if (sharedResources != null) {
+                this.scheduledExecutorProvider = sharedResources.isShareThreadPools() ? 
+                    null : (scheduledExecutorProvider != null ? scheduledExecutorProvider :
+                        new ScheduledExecutorProvider(conf.getNumIoThreads(), "pulsar-client-scheduled"));
+                
+                if (connectionPool != null) {
+                    connectionPoolReference = connectionPool;
                     dnsResolverGroupLocalInstance = null;
-                }
-                addressResolver = dnsResolverGroupReference.createAddressResolver(eventLoopGroupReference);
-                connectionPoolReference = ConnectionPool.builder()
-                        .instrumentProvider(instrumentProvider)
-                        .conf(conf)
-                        .eventLoopGroup(eventLoopGroupReference)
-                        .addressResolverSupplier(Optional.of(() -> addressResolver))
-                        .scheduledExecutorService(
+                    addressResolver = null;
+                } else {
+                    if (sharedResources.isShareDnsResolver()) {
+                        addressResolver = sharedResources.getSharedDnsResolver();
+                        dnsResolverGroupLocalInstance = null;
+                    } else {
+                        DnsResolverGroupImpl dnsResolverGroupReference;
+                        if (dnsResolverGroup == null) {
+                            dnsResolverGroupReference =
+                                    dnsResolverGroupLocalInstance = new DnsResolverGroupImpl(eventLoopGroupReference, conf);
+                        } else {
+                            dnsResolverGroupReference = dnsResolverGroup;
+                            dnsResolverGroupLocalInstance = null;
+                        }
+                        addressResolver = dnsResolverGroupReference.createAddressResolver(eventLoopGroupReference);
+                    }
+                    
+                    connectionPoolReference = ConnectionPool.builder()
+                            .instrumentProvider(instrumentProvider)
+                            .conf(conf)
+                            .eventLoopGroup(eventLoopGroupReference)
+                            .addressResolverSupplier(Optional.of(() -> addressResolver))
+                            .scheduledExecutorService(sharedResources.isShareThreadPools() ? 
+                                sharedResources.getSharedScheduledExecutor() :
                                 (ScheduledExecutorService) this.scheduledExecutorProvider.getExecutor())
-                        .build();
+                            .build();
+                }
+                this.cnxPool = connectionPoolReference;
+                
+                this.externalExecutorProvider = sharedResources.isShareThreadPools() ? 
+                    null : (externalExecutorProvider != null ? externalExecutorProvider :
+                        new ExecutorProvider(conf.getNumListenerThreads(), "pulsar-external-listener"));
+                this.internalExecutorProvider = sharedResources.isShareThreadPools() ? 
+                    null : (internalExecutorProvider != null ? internalExecutorProvider :
+                        new ExecutorProvider(conf.getNumIoThreads(), "pulsar-client-internal"));
+                this.lookupExecutorProvider = sharedResources.isShareThreadPools() ? 
+                    null : (lookupExecutorProvider != null ? lookupExecutorProvider :
+                        new ExecutorProvider(1, "pulsar-client-lookup"));
+            } else {
+                this.scheduledExecutorProvider = scheduledExecutorProvider != null ? scheduledExecutorProvider :
+                        new ScheduledExecutorProvider(conf.getNumIoThreads(), "pulsar-client-scheduled");
+                if (connectionPool != null) {
+                    connectionPoolReference = connectionPool;
+                    dnsResolverGroupLocalInstance = null;
+                    addressResolver = null;
+                } else {
+                    DnsResolverGroupImpl dnsResolverGroupReference;
+                    if (dnsResolverGroup == null) {
+                        dnsResolverGroupReference =
+                                dnsResolverGroupLocalInstance = new DnsResolverGroupImpl(eventLoopGroupReference, conf);
+                    } else {
+                        dnsResolverGroupReference = dnsResolverGroup;
+                        dnsResolverGroupLocalInstance = null;
+                    }
+                    addressResolver = dnsResolverGroupReference.createAddressResolver(eventLoopGroupReference);
+                    connectionPoolReference = ConnectionPool.builder()
+                            .instrumentProvider(instrumentProvider)
+                            .conf(conf)
+                            .eventLoopGroup(eventLoopGroupReference)
+                            .addressResolverSupplier(Optional.of(() -> addressResolver))
+                            .scheduledExecutorService(
+                                    (ScheduledExecutorService) this.scheduledExecutorProvider.getExecutor())
+                            .build();
+                }
+                this.cnxPool = connectionPoolReference;
+                this.externalExecutorProvider = externalExecutorProvider != null ? externalExecutorProvider :
+                        new ExecutorProvider(conf.getNumListenerThreads(), "pulsar-external-listener");
+                this.internalExecutorProvider = internalExecutorProvider != null ? internalExecutorProvider :
+                        new ExecutorProvider(conf.getNumIoThreads(), "pulsar-client-internal");
+                this.lookupExecutorProvider = lookupExecutorProvider != null ? lookupExecutorProvider :
+                        new ExecutorProvider(1, "pulsar-client-lookup");
             }
-            this.cnxPool = connectionPoolReference;
-            this.externalExecutorProvider = externalExecutorProvider != null ? externalExecutorProvider :
-                    new ExecutorProvider(conf.getNumListenerThreads(), "pulsar-external-listener");
-            this.internalExecutorProvider = internalExecutorProvider != null ? internalExecutorProvider :
-                    new ExecutorProvider(conf.getNumIoThreads(), "pulsar-client-internal");
-            this.lookupExecutorProvider = lookupExecutorProvider != null ? lookupExecutorProvider :
-                    new ExecutorProvider(1, "pulsar-client-lookup");
             if (conf.getServiceUrl().startsWith("http")) {
                 lookup = new HttpLookupService(instrumentProvider, conf, this.eventLoopGroup);
             } else {
+                ScheduledExecutorService scheduledExecutor = sharedResources != null && sharedResources.isShareThreadPools() ?
+                    sharedResources.getSharedScheduledExecutor() : this.scheduledExecutorProvider.getExecutor();
+                ExecutorService lookupExecutor = sharedResources != null && sharedResources.isShareThreadPools() ?
+                    sharedResources.getSharedLookupExecutor() : this.lookupExecutorProvider.getExecutor();
                 lookup = new BinaryProtoLookupService(this, conf.getServiceUrl(), conf.getListenerName(),
-                        conf.isUseTls(), this.scheduledExecutorProvider.getExecutor(),
-                        this.lookupExecutorProvider.getExecutor());
+                        conf.isUseTls(), scheduledExecutor, lookupExecutor);
             }
-            if (timer == null) {
+            if (sharedResources != null && sharedResources.isShareTimer()) {
+                this.timer = sharedResources.getSharedTimer();
+                needStopTimer = false;
+            } else if (timer == null) {
                 this.timer = new HashedWheelTimer(getThreadFactory("pulsar-timer"), 1, TimeUnit.MILLISECONDS);
                 needStopTimer = true;
             } else {
@@ -993,6 +1072,17 @@ public class PulsarClientImpl implements PulsarClient {
                     throwable = t;
                 }
             }
+            
+            // Close shared resources if this was the last client using them
+            if (sharedResources != null) {
+                try {
+                    sharedResources.close();
+                } catch (Throwable t) {
+                    log.warn("Failed to close shared resources", t);
+                    throwable = t;
+                }
+            }
+            
             if (throwable != null) {
                 throw throwable;
             }
@@ -1402,6 +1492,23 @@ public class PulsarClientImpl implements PulsarClient {
 
     InstrumentProvider instrumentProvider() {
         return instrumentProvider;
+    }
+
+    // Helper methods to access executors with shared resource support
+    ExecutorService getExternalExecutor() {
+        return externalExecutorProvider != null ? externalExecutorProvider.getExecutor() : null;
+    }
+
+    ExecutorService getInternalExecutor() {
+        return internalExecutorProvider != null ? internalExecutorProvider.getExecutor() : null;
+    }
+
+    ExecutorService getLookupExecutor() {
+        return lookupExecutorProvider != null ? lookupExecutorProvider.getExecutor() : null;
+    }
+
+    ScheduledExecutorService getScheduledExecutor() {
+        return scheduledExecutorProvider != null ? scheduledExecutorProvider.getExecutor() : null;
     }
 
 

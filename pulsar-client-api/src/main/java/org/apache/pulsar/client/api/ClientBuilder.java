@@ -167,6 +167,33 @@ public interface ClientBuilder extends Serializable, Cloneable {
     ClientBuilder listenerName(String name);
 
     /**
+     * Configure shared resources to be used by this PulsarClient instance.
+     *
+     * <p>This allows sharing of expensive resources like thread pools, DNS resolvers,
+     * event loops, and timers across multiple PulsarClient instances within the same JVM.
+     *
+     * <p>Example:
+     * <pre>{@code
+     * PulsarClientSharedResources sharedResources = PulsarClientSharedResources.builder()
+     *     .shareThreadPools(true)
+     *     .shareDnsResolver(true)
+     *     .shareEventLoop(true)
+     *     .shareTimer(true)
+     *     .build();
+     *
+     * PulsarClient client = PulsarClient.builder()
+     *     .serviceUrl("pulsar://localhost:6650")
+     *     .sharedResources(sharedResources)
+     *     .build();
+     * }</pre>
+     *
+     * @param sharedResources the shared resources to use
+     * @return the client builder instance
+     * @since 3.0.0
+     */
+    ClientBuilder sharedResources(PulsarClientSharedResources sharedResources);
+
+    /**
      * Release the connection if it is not used for more than {@param connectionMaxIdleSeconds} seconds.
      * Defaults to 25 seconds.
      *
